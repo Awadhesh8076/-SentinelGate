@@ -11,6 +11,9 @@ export interface GatewayConfig {
   redisConnectTimeoutMs: number;
   redisCommandTimeoutMs: number;
   redisKeyPrefix: string;
+  adminApiKey?: string;
+  adminRateLimit?: number;
+  adminRateWindowMs?: number;
 }
 
 export const config: GatewayConfig = {
@@ -24,4 +27,7 @@ export const config: GatewayConfig = {
   redisConnectTimeoutMs: Number(process.env.REDIS_CONNECT_TIMEOUT_MS) || 2000,
   redisCommandTimeoutMs: Number(process.env.REDIS_COMMAND_TIMEOUT_MS) || 1000,
   redisKeyPrefix: process.env.REDIS_KEY_PREFIX || 'sentinelgate:rl',
+  adminApiKey: process.env.ADMIN_API_KEY?.trim() || undefined,
+  adminRateLimit: Number(process.env.ADMIN_RATE_LIMIT) || 30,
+  adminRateWindowMs: Number(process.env.ADMIN_RATE_WINDOW_MS) || 60_000,
 };

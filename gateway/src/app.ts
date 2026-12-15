@@ -1,10 +1,16 @@
 import Fastify, { FastifyInstance } from 'fastify';
 import Redis from 'ioredis';
+import { adminRoutes } from './admin/routes';
 import { GatewayConfig } from './config';
+import { defaultDynamicPolicies, fromRoutePolicy } from './policies/defaults';
+import { InMemoryPolicyRepository } from './policies/memory-repository';
+import { RedisPolicyRepository } from './policies/redis-repository';
+import { PolicyRepository } from './policies/repository';
 import { registerProxyRoutes } from './proxy';
-import { routePolicies } from './rate-limiter/policies';
+import { FixedWindowRateLimiter } from './rate-limiter/fixed-window';
 import { registerRateLimiter } from './rate-limiter/plugin';
-import { Clock, RouteRateLimitPolicy } from './rate-limiter/types';
+import { RedisFixedWindowRateLimiter } from './rate-limiter/redis/redis-fixed-window';
+import { Clock, RateLimiter, RouteRateLimitPolicy } from './rate-limiter/types';
 import { closeRedisClient, createRedisClient } from './redis/client';
 
 export interface BuildGatewayAppOptions {
@@ -14,13 +20,19 @@ export interface BuildGatewayAppOptions {
   logger?: boolean;
   cleanupIntervalMs?: number;
   redisClient?: Redis;
+  policyRepository?: PolicyRepository;
 }
 
 export async function buildGatewayApp(
   options: BuildGatewayAppOptions,
 ): Promise<FastifyInstance> {
+  const enableLogger = options.logger ?? true;
   const app = Fastify({
-    logger: options.logger ?? true,
+    logger: enableLogger
+      ? {
+          redact: ['req.headers["x-admin-api-key"]'],
+        }
+      : false,
     trustProxy: false,
   });
 
@@ -58,6 +70,42 @@ export async function buildGatewayApp(
     });
   }
 
+  const repository: PolicyRepository =
+    options.policyRepository ??
+    (storage === 'redis'
+      ? new RedisPolicyRepository(redis!, options.config.redisKeyPrefix)
+      : new InMemoryPolicyRepository());
+
+  const initialPolicies = options.policies
+    ? options.policies.map(fromRoutePolicy)
+    : defaultDynamicPolicies;
+
+  try {
+    await repository.initDefaults(initialPolicies);
+  } catch (err) {
+    app.log.warn(
+      { err },
+      'Failed to initialize default policies at startup; continuing fail-closed',
+    );
+  }
+
+  const adminRateLimit = options.config.adminRateLimit ?? 30;
+  const adminRateWindowMs = options.config.adminRateWindowMs ?? 60_000;
+
+  const adminLimiter: RateLimiter =
+    storage === 'redis'
+      ? new RedisFixedWindowRateLimiter({
+          redis: redis!,
+          keyPrefix: `${options.config.redisKeyPrefix}:admin:fixed-window`,
+          limit: adminRateLimit,
+          windowMs: adminRateWindowMs,
+        })
+      : new FixedWindowRateLimiter({
+          limit: adminRateLimit,
+          windowMs: adminRateWindowMs,
+          clock: options.clock,
+        });
+
   app.get('/health', async () => {
     return {
       status: 'ok',
@@ -71,8 +119,15 @@ export async function buildGatewayApp(
     };
   });
 
+  await app.register(adminRoutes, {
+    prefix: '/admin',
+    repository,
+    adminApiKey: options.config.adminApiKey,
+    adminLimiter,
+  });
+
   await registerRateLimiter(app, {
-    policies: options.policies ?? routePolicies,
+    repository,
     storage,
     redis,
     redisKeyPrefix: options.config.redisKeyPrefix,

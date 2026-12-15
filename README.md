@@ -8,10 +8,11 @@
 
 **SentinelGate** sits in front of downstream microservices, enforces per-route rate-limiting policies before proxying traffic, and synchronizes rate-limit state across multiple gateway instances using Redis and atomic Lua execution.
 
-This repository currently implements **Phases 1–4**:
+This repository currently implements **Phases 1–5**:
 - Multi-service project structure (`gateway`, `user-service`, `product-service`)
 - Reverse proxy routing with path rewriting and upstream error handling
 - Three rate-limiting algorithms implemented from scratch (**Token Bucket**, **Sliding Window Log**, **Fixed Window**) in both in-memory and distributed Redis + Lua modes
+- **Dynamic rate-limiting policies** stored in Redis and managed at runtime via authenticated **Admin REST APIs** (`/admin/policies`) without restarting gateways
 - Automated unit, integration, and multi-gateway distributed tests
 
 ---
@@ -71,21 +72,26 @@ flowchart LR
 
 ## 4. Implemented vs. Planned Features
 
-### Implemented (Phases 1–4)
+### Implemented (Phases 1–5)
 - **Reverse Proxy & Routing:** Fastify + `@fastify/http-proxy` forwarding `/api/users` (`:3001`) and `/api/products` (`:3002`) with path rewriting, method/body/query preservation, and `502`/`504` upstream error handling.
 - **Sample Microservices:** In-memory Fastify `user-service` and `product-service` with CRUD-style `GET`/`POST` and `/health` endpoints.
 - **From-Scratch Rate Limiters (In-Memory & Redis):**
   - Token Bucket (Redis Hash + Lua)
   - Sliding Window Log (Redis Sorted Set + UUID members + Lua)
   - Fixed Window (Redis Hash + Lua)
+- **Dynamic Policies & Admin REST APIs (Phase 5):**
+  - Full CRUD + enable/disable via `/admin/policies` (`GET`, `POST`, `PATCH`, `DELETE`) without gateway restarts.
+  - Redis-backed shared policy storage with atomic Lua updates, `expectedVersion` optimistic concurrency, and idempotent default seeding.
+  - Admin security with `ADMIN_API_KEY`, `x-admin-api-key` constant-time verification, logger redaction, and separate `/admin` rate limiting.
+  - Deterministic route matching (method specificity > exact/param > wildcard) and conflict prevention (`409 Conflict`).
 - **Configurable Storage Mode:** Switch between `RATE_LIMIT_STORAGE=redis` (default) and `RATE_LIMIT_STORAGE=memory`.
-- **Multi-Instance Consistency:** Shared state across gateways on ports `3000`, `3010`, and `3020` using Redis server `TIME` and unified key prefixing (`sentinelgate:rl:<policy>:<algorithm>:<ip>`).
-- **Automated Test Suite:** 18 unit, integration, and Redis distributed tests using `node:test` and `tsx`.
+- **Multi-Instance Consistency:** Shared state and shared policies across gateways on ports `3000`, `3010`, and `3020`.
+- **Automated Test Suite:** 28 unit, integration, and Redis distributed tests using `node:test` and `tsx`.
 
 ### Planned (Not Yet Implemented)
-- **Fail-Open & Circuit Breaker Mechanisms (Phase 5):** Configurable fail-open fallback when Redis is down and circuit breakers for unhealthy downstream services.
-- **Real-Time Observability Dashboard (Phase 6):** Live throughput, 429 rate, and circuit-state UI using React, Tailwind CSS, and Socket.io.
-- **Full-Stack Containerization & k6 Load Benchmarks (Phase 7):** Dockerfiles for all services and reproducible k6 load-test scripts.
+- **Fail-Open & Circuit Breaker Mechanisms (Phase 6):** Configurable fail-open fallback when Redis is down and circuit breakers for unhealthy downstream services.
+- **Real-Time Observability Dashboard (Phase 7):** Live throughput, 429 rate, and circuit-state UI using React, Tailwind CSS, and Socket.io.
+- **Full-Stack Containerization & k6 Load Benchmarks (Phase 8):** Dockerfiles for all services and reproducible k6 load-test scripts.
 
 ---
 
@@ -155,6 +161,9 @@ Default configuration values:
 | `REDIS_CONNECT_TIMEOUT_MS` | `2000` | Bounded Redis connect timeout |
 | `REDIS_COMMAND_TIMEOUT_MS` | `1000` | Bounded Redis command timeout |
 | `REDIS_KEY_PREFIX` | `sentinelgate:rl` | Shared Redis key namespace |
+| `ADMIN_API_KEY` | *(unset)* | Required secret for `/admin/*` endpoints (`503` if unset) |
+| `ADMIN_RATE_LIMIT` | `30` | Max admin requests per window per IP |
+| `ADMIN_RATE_WINDOW_MS` | `60000` | Admin rate-limit window duration in ms |
 
 ### 3. Build TypeScript
 ```powershell
@@ -176,11 +185,11 @@ cd services\user-service; npm run dev
 cd services\product-service; npm run dev
 
 # Terminal 4: Gateway 1 (:3000)
-cd gateway; $env:PORT="3000"; npm run dev
+cd gateway; $env:PORT="3000"; $env:ADMIN_API_KEY="my-secret-admin-key"; npm run dev
 
 # Optional Terminals 5 & 6: Additional Gateway Instances (:3010, :3020)
-cd gateway; $env:PORT="3010"; npm run dev
-cd gateway; $env:PORT="3020"; npm run dev
+cd gateway; $env:PORT="3010"; $env:ADMIN_API_KEY="my-secret-admin-key"; npm run dev
+cd gateway; $env:PORT="3020"; $env:ADMIN_API_KEY="my-secret-admin-key"; npm run dev
 ```
 
 ---
@@ -191,8 +200,19 @@ cd gateway; $env:PORT="3020"; npm run dev
 | Method | Path | Description |
 | :--- | :--- | :--- |
 | `GET` | `/health` | Gateway health status (excluded from rate limiting) |
-| `*` | `/api/users` | Proxied to User Service `/users` (Token Bucket: `5` capacity, `1/s` refill) |
-| `*` | `/api/products` | Proxied to Product Service `/products` (Sliding Window Log: `5` req / `60s`) |
+| `*` | `/api/users` | Proxied to User Service `/users` (Default: Token Bucket `5` capacity, `1/s` refill) |
+| `*` | `/api/products` | Proxied to Product Service `/products` (Default: Sliding Window Log `5` req / `60s`) |
+
+### Admin REST APIs (Requires `x-admin-api-key` header)
+| Method | Path | Status Codes | Description |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/admin/policies` | `200`, `401`, `429`, `503` | List all rate-limiting policies |
+| `GET` | `/admin/policies/:id` | `200`, `401`, `404`, `429`, `503` | Get a single policy by ID |
+| `POST` | `/admin/policies` | `201`, `400`, `401`, `409`, `429`, `503` | Create a new dynamic policy |
+| `PATCH` | `/admin/policies/:id` | `200`, `400`, `401`, `404`, `409`, `429`, `503` | Update, enable, or disable a policy (`expectedVersion` supported) |
+| `DELETE` | `/admin/policies/:id` | `204`, `401`, `404`, `409`, `429`, `503` | Delete a custom policy (`409` for protected default policies) |
+
+For policy synchronization, counter migration behavior, and security details, see [docs/dynamic-rate-limiting.md](docs/dynamic-rate-limiting.md).
 
 ### Backend Services
 - **User Service (`:3001`)**: `GET /health`, `GET /users`, `GET /users/:id`, `POST /users`
@@ -254,6 +274,41 @@ $ports = @(3000, 3010, 3000, 3020, 3010, 3020, 3000)
 }
 ```
 
+### Admin API Examples (PowerShell & Postman)
+
+**Example `POST /admin/policies` body (Sliding Window Log):**
+```json
+{
+  "id": "users-post-strict",
+  "name": "Strict POST Users",
+  "routePattern": "/api/users",
+  "method": "POST",
+  "algorithm": "sliding-window-log",
+  "limit": 2,
+  "windowMs": 60000
+}
+```
+
+**Example `PATCH /admin/policies/products-policy` body:**
+```json
+{
+  "limit": 2,
+  "expectedVersion": 1
+}
+```
+
+**PowerShell Admin & Multi-Gateway Dynamic Update Test:**
+```powershell
+$headers = @{ "x-admin-api-key" = "my-secret-admin-key" }
+
+# List policies
+Invoke-RestMethod -Uri "http://127.0.0.1:3000/admin/policies" -Method Get -Headers $headers
+
+# Update products-policy limit to 2 across all running gateways without restart
+Invoke-RestMethod -Uri "http://127.0.0.1:3000/admin/policies/products-policy" -Method Patch -Headers $headers -ContentType "application/json" -Body '{"limit":2}'
+```
+*(In Postman, set method to `PATCH`, URL to `http://127.0.0.1:3000/admin/policies/products-policy`, header `x-admin-api-key`, and raw JSON body.)*
+
 ---
 
 ## 12. Actual Test Results
@@ -263,22 +318,25 @@ All checks below were executed against the current codebase:
 - **TypeScript Compilation (`npm run build`)**:
   - `gateway`, `services/user-service`, and `services/product-service` all compiled with exit code `0`.
 - **Automated Test Suite (`npx tsx --test tests/*.test.ts`)**:
-  - **18 / 18 tests passed** across **5 suites** (`0` failed, `0` skipped, `4791.3 ms`):
-    - `Gateway Rate Limiting Integration` (`3/3`): `/health` exclusion, Token Bucket blocking before upstream, independent Sliding Window Log state.
-    - `FixedWindowRateLimiter` (`3/3`): limit enforcement, window resets, client isolation & cleanup.
-    - `TokenBucketRateLimiter` (`3/3`): capacity enforcement, elapsed-time refill, capacity cap & fractional retry calculation, client isolation & cleanup.
-    - `SlidingWindowLogRateLimiter` (`2/2`): rolling expiration, client isolation & cleanup.
-    - `Redis Distributed Rate Limiting Integration` (`7/7`): shared state across 3 gateway instances, 15-request concurrent Lua atomicity, persistence across gateway restarts, controlled HTTP `503` when Redis is unreachable, Redis Token Bucket refill & TTL, Sorted Set unique UUID members & expiration, Redis Fixed Window boundaries.
-- **Live 3-Gateway Distributed Test (Ports `3000`, `3010`, `3020` on `/api/products`, `5` req / `60s`)**:
-  - Requests 1–5 (`3000 -> 3010 -> 3000 -> 3020 -> 3010`): all returned `200` with `X-RateLimit-Remaining` decrementing `4 -> 3 -> 2 -> 1 -> 0`.
-  - Requests 6–7 (`3020`, `3000`): both returned `429 Too Many Requests` with `Retry-After: 60`.
+  - **28 / 28 tests passed** across **8 suites** (`0` failed, `0` skipped, `6836.1 ms`):
+    - `Dynamic Policy Validation & Route Precedence` (`3/3`)
+    - `Admin REST API & Dynamic In-Memory Gateway` (`3/3`)
+    - `Dynamic Policies with Redis Integration` (`4/4`): 3-gateway live limit update without restart + counter preservation, algorithm switching + gateway restart persistence, concurrent `expectedVersion` conflict (`200` vs `409`), Redis unavailable (`503`)
+    - `Gateway Rate Limiting Integration` (`3/3`)
+    - `FixedWindowRateLimiter` (`3/3`), `TokenBucketRateLimiter` (`3/3`), `SlidingWindowLogRateLimiter` (`2/2`)
+    - `Redis Distributed Rate Limiting Integration` (`7/7`)
+- **Live 3-Gateway Phase 5 Verification (Ports `3000`, `3010`, `3020` on `/api/products`)**:
+  - Initial requests to `3000`, `3010`, `3020` all returned `200` with `X-RateLimit-Limit: 5` and `Remaining` decrementing `4 -> 3 -> 2`.
+  - Unauthenticated `GET /admin/policies` returned `401 Unauthorized`.
+  - Authenticated `PATCH /admin/policies/products-policy` (`limit: 2`) returned `200` (`version: 2`); subsequent requests to `3000`, `3010`, and `3020` immediately returned `429` with `X-RateLimit-Limit: 2` without restarting.
+  - Authenticated `PATCH` raising `limit: 4` (`version: 3`) immediately allowed `1` more request on `3010` (`200`, `Remaining: 0`), confirming counter preservation.
 
 ---
 
 ## 13. Current Limitations
 
-- **Fail-Closed on Redis Outage:** If Redis goes down, rate-limited endpoints return `503 Service Unavailable` rather than failing open.
-- **Static Route Policies:** Policies are defined in `gateway/src/rate-limiter/policies.ts` rather than loaded dynamically.
+- **Extra Redis Lookup per Request:** Reading policies from Redis on each protected request adds one `HVALS` round-trip per request (trading a small latency overhead for zero stale caches).
+- **Fail-Closed on Redis Outage:** If Redis goes down, protected endpoints and `/admin/*` return `503 Service Unavailable`.
 - **Single Redis Node:** Uses a single Redis instance without Sentinel or Cluster replication.
 - **No Frontend or Load Benchmarks Yet:** The React dashboard and k6 load-test scripts are not yet implemented.
 
@@ -286,6 +344,6 @@ All checks below were executed against the current codebase:
 
 ## 14. Future Development Roadmap
 
-- **Phase 5 (Planned):** Circuit Breaker for downstream services and configurable Fail-Open / Fail-Closed modes for Redis outages.
-- **Phase 6 (Planned):** Real-time monitoring dashboard (React, Tailwind CSS, Socket.io) displaying live throughput, blocked requests, and circuit states.
-- **Phase 7 (Planned):** Full-stack Docker Compose setup and k6 load-testing benchmarks.
+- **Phase 6 (Planned):** Circuit Breaker for downstream services and configurable Fail-Open / Fail-Closed modes for Redis outages.
+- **Phase 7 (Planned):** Real-time monitoring dashboard (React, Tailwind CSS, Socket.io) displaying live throughput, blocked requests, and circuit states.
+- **Phase 8 (Planned):** Full-stack Docker Compose setup and k6 load-testing benchmarks.
