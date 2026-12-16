@@ -1,15 +1,32 @@
 import { FastifyInstance } from 'fastify';
 import Redis from 'ioredis';
-import { RateLimitStorageMode } from '../config';
+import { RateLimitStorageMode, RedisFailureMode } from '../config';
 import { matchPolicy } from '../policies/matcher';
 import { PolicyRepository } from '../policies/repository';
 import { DynamicRateLimitPolicy } from '../policies/types';
+import { isRedisBackendError } from '../redis/errors';
 import { createPolicyRateLimiter } from './factory';
 import { Clock, RateLimiter, RateLimitResult } from './types';
 
+const SENSITIVE_ROUTE_PREFIXES = [
+  '/api/auth',
+  '/api/payments',
+  '/api/billing',
+  '/api/admin',
+];
+
+export function isSensitiveRoute(path: string): boolean {
+  return SENSITIVE_ROUTE_PREFIXES.some(
+    (prefix) => path === prefix || path.startsWith(`${prefix}/`),
+  );
+}
+
 export interface RateLimiterPluginOptions {
   repository: PolicyRepository;
+  initialPolicies?: DynamicRateLimitPolicy[];
+  defaultsInitialized?: boolean;
   storage?: RateLimitStorageMode;
+  redisFailureMode?: RedisFailureMode;
   redis?: Redis;
   redisKeyPrefix?: string;
   clock?: Clock;
@@ -25,6 +42,8 @@ export async function registerRateLimiter(
   options: RateLimiterPluginOptions,
 ): Promise<void> {
   const storage: RateLimitStorageMode = options.storage ?? 'memory';
+  const redisFailureMode: RedisFailureMode = options.redisFailureMode ?? 'closed';
+  let defaultsSeeded = options.defaultsInitialized ?? true;
   const memoryLimiters = new Map<string, { limiter: RateLimiter; signature: string }>();
 
   const cleanupIntervalMs = options.cleanupIntervalMs ?? 60_000;
@@ -80,41 +99,53 @@ export async function registerRateLimiter(
       return;
     }
 
-    let policies: DynamicRateLimitPolicy[];
+    let result: RateLimitResult | undefined;
+
     try {
-      policies = await options.repository.list();
-    } catch (err) {
-      request.log.error(
-        { err },
-        'Policy repository unavailable; returning 503',
-      );
-      return reply.status(503).send({
-        statusCode: 503,
-        error: 'Service Unavailable',
-        message: 'Rate limiting service is temporarily unavailable.',
-      });
-    }
+      // If Redis was down at startup, lazily seed defaults once Redis recovers
+      if (!defaultsSeeded && options.initialPolicies) {
+        await options.repository.initDefaults(options.initialPolicies);
+        defaultsSeeded = true;
+      }
 
-    const matched = matchPolicy(path, request.method, policies);
-    if (!matched) {
-      return;
-    }
+      const policies = await options.repository.list();
+      const matched = matchPolicy(path, request.method, policies);
+      if (!matched) {
+        return;
+      }
 
-    // request.ip uses the socket remoteAddress (trustProxy is false by default),
-    // so client-supplied X-Forwarded-For headers are not blindly trusted.
-    const clientKey =
-      storage === 'redis'
-        ? request.ip
-        : `${matched.id}:${matched.algorithm}:${request.ip}`;
+      // request.ip uses the socket remoteAddress (trustProxy is false by default),
+      // so client-supplied X-Forwarded-For headers are not blindly trusted.
+      const clientKey =
+        storage === 'redis'
+          ? request.ip
+          : `${matched.id}:${matched.algorithm}:${request.ip}`;
 
-    let result: RateLimitResult;
-    try {
       const limiter = getLimiterForPolicy(matched);
       result = await limiter.consume(clientKey);
     } catch (err) {
+      if (
+        storage === 'redis' &&
+        redisFailureMode === 'open' &&
+        isRedisBackendError(err) &&
+        !isSensitiveRoute(path)
+      ) {
+        request.log.warn(
+          { err, path, mode: 'fail-open' },
+          'Redis unavailable; bypassing rate limit in degraded fail-open mode',
+        );
+        reply.header('X-RateLimit-Degraded', 'true');
+        reply.header('X-RateLimit-Mode', 'fail-open');
+        return;
+      }
+
+      if (!isRedisBackendError(err)) {
+        throw err;
+      }
+
       request.log.error(
-        { err, policyId: matched.id },
-        'Rate limiter backend unavailable; returning 503',
+        { err, path, mode: redisFailureMode },
+        'Rate limiter backend unavailable; failing closed with 503',
       );
       return reply.status(503).send({
         statusCode: 503,

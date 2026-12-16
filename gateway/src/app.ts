@@ -1,6 +1,7 @@
 import Fastify, { FastifyInstance } from 'fastify';
 import Redis from 'ioredis';
 import { adminRoutes } from './admin/routes';
+import { CircuitBreaker } from './circuit-breaker/circuit-breaker';
 import { GatewayConfig } from './config';
 import { defaultDynamicPolicies, fromRoutePolicy } from './policies/defaults';
 import { InMemoryPolicyRepository } from './policies/memory-repository';
@@ -80,12 +81,14 @@ export async function buildGatewayApp(
     ? options.policies.map(fromRoutePolicy)
     : defaultDynamicPolicies;
 
+  let defaultsInitialized = false;
   try {
     await repository.initDefaults(initialPolicies);
+    defaultsInitialized = true;
   } catch (err) {
     app.log.warn(
       { err },
-      'Failed to initialize default policies at startup; continuing fail-closed',
+      'Failed to initialize default policies at startup; will retry when Redis is available',
     );
   }
 
@@ -106,11 +109,30 @@ export async function buildGatewayApp(
           clock: options.clock,
         });
 
+  const breakerSettings = {
+    enabled: options.config.circuitBreakerEnabled ?? true,
+    failureThreshold: options.config.circuitBreakerFailureThreshold ?? 5,
+    resetTimeoutMs: options.config.circuitBreakerResetTimeoutMs ?? 30_000,
+    halfOpenMaxRequests: options.config.circuitBreakerHalfOpenMaxRequests ?? 1,
+    clock: options.clock,
+  };
+
+  const userBreaker = new CircuitBreaker({
+    serviceName: 'user-service',
+    ...breakerSettings,
+  });
+
+  const productBreaker = new CircuitBreaker({
+    serviceName: 'product-service',
+    ...breakerSettings,
+  });
+
   app.get('/health', async () => {
     return {
       status: 'ok',
       service: 'api-gateway',
       rateLimitStorage: storage,
+      redisFailureMode: options.config.redisFailureMode ?? 'closed',
       timestamp: new Date().toISOString(),
       upstreams: {
         userService: options.config.userServiceUrl,
@@ -124,18 +146,25 @@ export async function buildGatewayApp(
     repository,
     adminApiKey: options.config.adminApiKey,
     adminLimiter,
+    circuitBreakers: [userBreaker, productBreaker],
   });
 
   await registerRateLimiter(app, {
     repository,
+    initialPolicies,
+    defaultsInitialized,
     storage,
+    redisFailureMode: options.config.redisFailureMode ?? 'closed',
     redis,
     redisKeyPrefix: options.config.redisKeyPrefix,
     clock: options.clock,
     cleanupIntervalMs: options.cleanupIntervalMs,
   });
 
-  await registerProxyRoutes(app, options.config);
+  await registerProxyRoutes(app, options.config, {
+    userService: userBreaker,
+    productService: productBreaker,
+  });
 
   return app;
 }

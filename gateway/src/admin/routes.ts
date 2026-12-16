@@ -1,4 +1,5 @@
 import { FastifyInstance, FastifyReply } from 'fastify';
+import { CircuitBreaker } from '../circuit-breaker/circuit-breaker';
 import {
   PolicyConflictError,
   PolicyNotFoundError,
@@ -13,6 +14,7 @@ export interface AdminRoutesOptions {
   repository: PolicyRepository;
   adminApiKey?: string;
   adminLimiter: RateLimiter;
+  circuitBreakers?: CircuitBreaker[];
 }
 
 const createPolicySchema = {
@@ -90,6 +92,9 @@ export async function adminRoutes(
   app: FastifyInstance,
   options: AdminRoutesOptions,
 ): Promise<void> {
+  // Authenticate first so unauthenticated callers always get 401/503 without probing Redis
+  app.addHook('onRequest', createAdminAuthHook(options.adminApiKey));
+
   // Separate rate limit for /admin/* endpoints to protect against brute-force attempts
   app.addHook('onRequest', async (request, reply) => {
     try {
@@ -115,8 +120,6 @@ export async function adminRoutes(
       });
     }
   });
-
-  app.addHook('onRequest', createAdminAuthHook(options.adminApiKey));
 
   app.get('/policies', async (_request, reply) => {
     try {
@@ -183,4 +186,13 @@ export async function adminRoutes(
       }
     },
   );
+
+  app.get('/circuit-breakers', async () => {
+    return {
+      scope: 'current-gateway-instance',
+      note: 'Circuit breaker state and metrics are local to this gateway instance.',
+      timestamp: new Date().toISOString(),
+      circuitBreakers: (options.circuitBreakers ?? []).map((cb) => cb.getSnapshot()),
+    };
+  });
 }

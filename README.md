@@ -8,11 +8,12 @@
 
 **SentinelGate** sits in front of downstream microservices, enforces per-route rate-limiting policies before proxying traffic, and synchronizes rate-limit state across multiple gateway instances using Redis and atomic Lua execution.
 
-This repository currently implements **Phases 1–5**:
+This repository currently implements **Phases 1–6**:
 - Multi-service project structure (`gateway`, `user-service`, `product-service`)
-- Reverse proxy routing with path rewriting and upstream error handling
+- Reverse proxy routing with path rewriting, upstream timeouts (`504`), and error handling (`502`/`503`)
 - Three rate-limiting algorithms implemented from scratch (**Token Bucket**, **Sliding Window Log**, **Fixed Window**) in both in-memory and distributed Redis + Lua modes
 - **Dynamic rate-limiting policies** stored in Redis and managed at runtime via authenticated **Admin REST APIs** (`/admin/policies`) without restarting gateways
+- **Circuit Breakers & Fault Tolerance** with per-service `CLOSED`/`OPEN`/`HALF_OPEN` state machines, configurable `REDIS_FAILURE_MODE` (`closed` / `open`), automatic Redis recovery, and `/admin/circuit-breakers` monitoring
 - Automated unit, integration, and multi-gateway distributed tests
 
 ---
@@ -72,7 +73,7 @@ flowchart LR
 
 ## 4. Implemented vs. Planned Features
 
-### Implemented (Phases 1–5)
+### Implemented (Phases 1–6)
 - **Reverse Proxy & Routing:** Fastify + `@fastify/http-proxy` forwarding `/api/users` (`:3001`) and `/api/products` (`:3002`) with path rewriting, method/body/query preservation, and `502`/`504` upstream error handling.
 - **Sample Microservices:** In-memory Fastify `user-service` and `product-service` with CRUD-style `GET`/`POST` and `/health` endpoints.
 - **From-Scratch Rate Limiters (In-Memory & Redis):**
@@ -84,12 +85,14 @@ flowchart LR
   - Redis-backed shared policy storage with atomic Lua updates, `expectedVersion` optimistic concurrency, and idempotent default seeding.
   - Admin security with `ADMIN_API_KEY`, `x-admin-api-key` constant-time verification, logger redaction, and separate `/admin` rate limiting.
   - Deterministic route matching (method specificity > exact/param > wildcard) and conflict prevention (`409 Conflict`).
+- **Circuit Breakers & Fault Tolerance (Phase 6):**
+  - Independent per-service circuit breakers (`CLOSED`, `OPEN`, `HALF_OPEN`) with epoch protection for late responses, `503` + `Retry-After` when open, and `GET /admin/circuit-breakers` monitoring.
+  - Configurable `UPSTREAM_TIMEOUT_MS` (`504 Gateway Timeout`) and `REDIS_FAILURE_MODE` (`closed` default, or `open` with `X-RateLimit-Degraded: true`, sensitive-route protection, and automatic Redis recovery).
 - **Configurable Storage Mode:** Switch between `RATE_LIMIT_STORAGE=redis` (default) and `RATE_LIMIT_STORAGE=memory`.
 - **Multi-Instance Consistency:** Shared state and shared policies across gateways on ports `3000`, `3010`, and `3020`.
-- **Automated Test Suite:** 28 unit, integration, and Redis distributed tests using `node:test` and `tsx`.
+- **Automated Test Suite:** 36 unit, integration, and Redis distributed tests using `node:test` and `tsx`.
 
 ### Planned (Not Yet Implemented)
-- **Fail-Open & Circuit Breaker Mechanisms (Phase 6):** Configurable fail-open fallback when Redis is down and circuit breakers for unhealthy downstream services.
 - **Real-Time Observability Dashboard (Phase 7):** Live throughput, 429 rate, and circuit-state UI using React, Tailwind CSS, and Socket.io.
 - **Full-Stack Containerization & k6 Load Benchmarks (Phase 8):** Dockerfiles for all services and reproducible k6 load-test scripts.
 
@@ -211,8 +214,9 @@ cd gateway; $env:PORT="3020"; $env:ADMIN_API_KEY="my-secret-admin-key"; npm run 
 | `POST` | `/admin/policies` | `201`, `400`, `401`, `409`, `429`, `503` | Create a new dynamic policy |
 | `PATCH` | `/admin/policies/:id` | `200`, `400`, `401`, `404`, `409`, `429`, `503` | Update, enable, or disable a policy (`expectedVersion` supported) |
 | `DELETE` | `/admin/policies/:id` | `204`, `401`, `404`, `409`, `429`, `503` | Delete a custom policy (`409` for protected default policies) |
+| `GET` | `/admin/circuit-breakers` | `200`, `401`, `429`, `503` | Inspect per-service circuit breaker states and metrics on this gateway instance |
 
-For policy synchronization, counter migration behavior, and security details, see [docs/dynamic-rate-limiting.md](docs/dynamic-rate-limiting.md).
+For policy synchronization and counter migration, see [docs/dynamic-rate-limiting.md](docs/dynamic-rate-limiting.md). For circuit breaker and fault-tolerance details, see [docs/fault-tolerance.md](docs/fault-tolerance.md).
 
 ### Backend Services
 - **User Service (`:3001`)**: `GET /health`, `GET /users`, `GET /users/:id`, `POST /users`
@@ -318,10 +322,13 @@ All checks below were executed against the current codebase:
 - **TypeScript Compilation (`npm run build`)**:
   - `gateway`, `services/user-service`, and `services/product-service` all compiled with exit code `0`.
 - **Automated Test Suite (`npx tsx --test tests/*.test.ts`)**:
-  - **28 / 28 tests passed** across **8 suites** (`0` failed, `0` skipped, `6836.1 ms`):
+  - **36 / 36 tests passed** across **11 suites** (`0` failed, `0` skipped, `8388.4 ms`):
+    - `Phase 6 Configuration Validation` (`1/1`)
+    - `CircuitBreaker State Machine` (`4/4`): `CLOSED` reset, `OPEN` threshold + `Retry-After` + `HALF_OPEN`, concurrent probe protection + recovery/reopen, epoch protection for late responses + `4xx` non-failure
+    - `Phase 6 Fault Tolerance & Recovery Integration` (`3/3`): per-service breaker isolation + `504` timeout + `/admin/circuit-breakers`, Redis fail-closed (`503`) vs fail-open (`X-RateLimit-Degraded`) + secure admin + active breaker, automatic Redis recovery
     - `Dynamic Policy Validation & Route Precedence` (`3/3`)
     - `Admin REST API & Dynamic In-Memory Gateway` (`3/3`)
-    - `Dynamic Policies with Redis Integration` (`4/4`): 3-gateway live limit update without restart + counter preservation, algorithm switching + gateway restart persistence, concurrent `expectedVersion` conflict (`200` vs `409`), Redis unavailable (`503`)
+    - `Dynamic Policies with Redis Integration` (`4/4`)
     - `Gateway Rate Limiting Integration` (`3/3`)
     - `FixedWindowRateLimiter` (`3/3`), `TokenBucketRateLimiter` (`3/3`), `SlidingWindowLogRateLimiter` (`2/2`)
     - `Redis Distributed Rate Limiting Integration` (`7/7`)
